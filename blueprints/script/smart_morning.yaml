@@ -1,0 +1,158 @@
+blueprint:
+  name: Smart Morning - Cover Assistant
+  description: >
+    Displays a contextual morning popup suggesting
+    which shutters to open.
+
+    Requires Browser Mod.
+
+    No shutters are moved automatically.
+
+  domain: script
+  author: rickmpr
+
+  input:
+    covers:
+      name: Shutters
+      description: Select the shutters to control.
+      selector:
+        entity:
+          domain: cover
+          multiple: true
+
+    morning_start:
+      name: Morning start
+      default: "06:30:00"
+      selector:
+        time: {}
+
+    morning_end:
+      name: Morning end
+      default: "11:00:00"
+      selector:
+        time: {}
+
+    sunrise_offset:
+      name: Minutes before sunrise
+      default: 30
+      selector:
+        number:
+          min: 0
+          max: 120
+          step: 5
+          mode: slider
+
+    last_notification:
+      name: Last notification
+      description: >
+        Select a date-only input_datetime helper.
+        Use a separate helper for each user.
+      selector:
+        entity:
+          domain: input_datetime
+
+    popup_title:
+      name: Popup title
+      default: "Good morning!"
+      selector:
+        text: {}
+
+    popup_message:
+      name: Popup message
+      default: "Would you like to open the shutters?"
+      selector:
+        text: {}
+
+mode: single
+
+fields:
+  browser_id:
+    name: Browser ID
+    required: true
+    selector:
+      text: {}
+
+variables:
+  selected_covers: !input covers
+  start_time: !input morning_start
+  end_time: !input morning_end
+  offset_minutes: !input sunrise_offset
+  notification_helper: !input last_notification
+  title_text: !input popup_title
+  message_text: !input popup_message
+
+sequence:
+  - condition: template
+    value_template: >
+      {{ browser_id is defined
+         and browser_id | string | length > 0
+         and browser_id != 'THIS' }}
+
+  - condition: template
+    value_template: >
+      {% set current_time = now().strftime('%H:%M:%S') %}
+      {{ start_time <= current_time < end_time }}
+
+  - condition: template
+    value_template: >
+      {% set sunrise = as_timestamp(
+        state_attr('sun.sun', 'next_rising'),
+        0
+      ) %}
+      {% set current = as_timestamp(now()) %}
+
+      {{
+        is_state('sun.sun', 'above_horizon')
+        or (
+          sunrise > 0
+          and 0 <= sunrise - current <= offset_minutes * 60
+        )
+      }}
+
+  - condition: template
+    value_template: >
+      {% set ns = namespace(closed=false) %}
+
+      {% for cover in selected_covers %}
+        {% set position = state_attr(
+          cover,
+          'current_position'
+        ) %}
+
+        {% if states(cover) == 'closed'
+          or (position is number and position == 0) %}
+          {% set ns.closed = true %}
+        {% endif %}
+      {% endfor %}
+
+      {{ ns.closed }}
+
+  - condition: template
+    value_template: >
+      {{
+        states(notification_helper)
+        != now().strftime('%Y-%m-%d')
+      }}
+
+  - action: browser_mod.popup
+    data:
+      browser_id: "{{ browser_id }}"
+      title: "{{ title_text }}"
+      dismissable: true
+      right_button: Not now
+
+      content:
+        type: vertical-stack
+        cards:
+          - type: markdown
+            content: "{{ message_text }}"
+
+          - type: entities
+            title: Shutters
+            entities: !input covers
+
+  - action: input_datetime.set_datetime
+    target:
+      entity_id: "{{ notification_helper }}"
+    data:
+      date: "{{ now().strftime('%Y-%m-%d') }}"
