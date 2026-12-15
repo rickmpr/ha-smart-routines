@@ -1,0 +1,438 @@
+blueprint:
+  name: Smart Morning - Cover Assistant v0.2.2
+
+  description: >
+    Contextual morning assistant for Home Assistant.
+
+    Displays a compact popup with dynamically generated
+    Mushroom cover cards.
+
+    Features:
+    - Dynamic cover selection
+    - Sunrise-based conditions
+    - Configurable morning window
+    - Daily notification control
+    - Safe visual test mode
+    - Compact popup layout
+    - Improved cover names
+    - Theme-aware styling
+
+    Requires:
+    - Browser Mod
+    - Mushroom Cards
+    - Card Mod
+
+    Covers are never moved automatically.
+
+  domain: script
+  author: rickmpr
+
+  input:
+
+    covers:
+      name: Shutters
+      description: >
+        Select the shutters to control.
+        Supports multiple cover entities.
+      selector:
+        entity:
+          domain: cover
+          multiple: true
+
+    morning_start:
+      name: Morning start
+      default: "06:30:00"
+      selector:
+        time: {}
+
+    morning_end:
+      name: Morning end
+      default: "11:00:00"
+      selector:
+        time: {}
+
+    sunrise_offset:
+      name: Minutes before sunrise
+      default: 30
+      selector:
+        number:
+          min: 0
+          max: 120
+          step: 5
+          mode: slider
+
+    last_notification:
+      name: Last notification
+      description: >
+        Select a date-only input_datetime helper.
+        Use a separate helper for each user.
+      selector:
+        entity:
+          domain: input_datetime
+
+    popup_title:
+      name: Popup title
+      default: "Good morning!"
+      selector:
+        text: {}
+
+    popup_message:
+      name: Popup message
+      default: "Would you like to open the shutters?"
+      selector:
+        text: {}
+
+    dismiss_text:
+      name: Dismiss button
+      default: "Not now"
+      selector:
+        text: {}
+
+    open_all_text:
+      name: Open all button
+      default: "Open all"
+      selector:
+        text: {}
+
+    confirmation_text:
+      name: Open all confirmation
+      default: "Open all selected shutters?"
+      selector:
+        text: {}
+
+    test_mode:
+      name: Test mode
+      description: >
+        Preview the popup at any time.
+
+        Ignores time, sunrise, cover state and
+        daily notification conditions.
+
+        Does not update the notification helper.
+
+        Cover movement controls are disabled.
+
+      default: false
+      selector:
+        boolean: {}
+
+mode: single
+
+fields:
+  browser_id:
+    name: Browser ID
+    description: Browser Mod browser identifier
+    required: true
+    selector:
+      text: {}
+
+variables:
+  selected_covers: !input covers
+  start_time: !input morning_start
+  end_time: !input morning_end
+  offset_minutes: !input sunrise_offset
+  notification_helper: !input last_notification
+  title_text: !input popup_title
+  message_text: !input popup_message
+  dismiss_label: !input dismiss_text
+  open_all_label: !input open_all_text
+  confirmation_label: !input confirmation_text
+  testing: !input test_mode
+
+sequence:
+
+  # ==========================================
+  # 1. VALIDATE BROWSER
+  # ==========================================
+
+  - condition: template
+    value_template: >
+      {{ browser_id is defined
+         and browser_id | string | length > 0
+         and browser_id != 'THIS' }}
+
+  # ==========================================
+  # 2. CHECK MORNING WINDOW
+  # ==========================================
+
+  - condition: template
+    value_template: >
+      {% if testing %}
+        true
+      {% else %}
+        {% set current_time = now().strftime('%H:%M:%S') %}
+        {{ start_time <= current_time < end_time }}
+      {% endif %}
+
+  # ==========================================
+  # 3. CHECK SUNRISE
+  # ==========================================
+
+  - condition: template
+    value_template: >
+      {% if testing %}
+        true
+      {% else %}
+
+        {% set sunrise = as_timestamp(
+          state_attr('sun.sun', 'next_rising'),
+          0
+        ) %}
+
+        {% set current = as_timestamp(now()) %}
+
+        {{
+          is_state('sun.sun', 'above_horizon')
+          or (
+            sunrise > 0
+            and 0 <= sunrise - current <= offset_minutes * 60
+          )
+        }}
+
+      {% endif %}
+
+  # ==========================================
+  # 4. CHECK CLOSED COVERS
+  # ==========================================
+
+  - condition: template
+    value_template: >
+      {% if testing %}
+        true
+      {% else %}
+
+        {% set ns = namespace(closed=false) %}
+
+        {% for cover in selected_covers %}
+
+          {% set position = state_attr(
+            cover,
+            'current_position'
+          ) %}
+
+          {% if states(cover) == 'closed'
+            or (position is number and position == 0) %}
+
+            {% set ns.closed = true %}
+
+          {% endif %}
+
+        {% endfor %}
+
+        {{ ns.closed }}
+
+      {% endif %}
+
+  # ==========================================
+  # 5. CHECK DAILY NOTIFICATION
+  # ==========================================
+
+  - condition: template
+    value_template: >
+      {% if testing %}
+        true
+      {% else %}
+        {{
+          states(notification_helper)
+          != now().strftime('%Y-%m-%d')
+        }}
+      {% endif %}
+
+  # ==========================================
+  # 6. BUILD DYNAMIC CARDS
+  # ==========================================
+
+  - variables:
+      popup_cards: >-
+        {% set ns = namespace(cards=[]) %}
+
+        {% set header = {
+          'type': 'custom:mushroom-template-card',
+          'primary': message_text,
+          'secondary':
+            'Pré-visualização sem comandos'
+            if testing else
+            'Escolhe os estores que pretendes abrir',
+          'icon': 'mdi:weather-sunny',
+          'icon_color': 'amber',
+          'tap_action': {
+            'action': 'none'
+          },
+          'card_mod': {
+            'style': '
+              ha-card {
+                background: transparent !important;
+                border: none !important;
+                box-shadow: none !important;
+                padding: 2px 4px !important;
+              }
+            '
+          }
+        } %}
+
+        {% set ns.cards = ns.cards + [header] %}
+
+        {% for cover in selected_covers %}
+
+          {% set friendly = state_attr(
+            cover,
+            'friendly_name'
+          ) or cover %}
+
+          {% set words = friendly.split(' ') %}
+
+          {% set half = (words | length) // 2 %}
+
+          {% if words | length > 1
+            and words | length % 2 == 0
+            and words[:half] == words[half:] %}
+
+            {% set friendly = words[:half] | join(' ') %}
+
+          {% endif %}
+
+          {% set card = {
+            'type': 'custom:mushroom-cover-card',
+            'entity': cover,
+            'name': friendly,
+            'icon': 'mdi:window-shutter',
+            'show_buttons_control': not testing,
+            'show_position_control': false,
+            'layout': 'horizontal',
+            'tap_action': {
+              'action': 'none'
+              if testing else
+              'more-info'
+            },
+            'hold_action': {
+              'action': 'none'
+            },
+            'double_tap_action': {
+              'action': 'none'
+            },
+            'card_mod': {
+              'style': '
+                ha-card {
+                  border-radius: 18px !important;
+                  border: 1px solid
+                    var(--divider-color) !important;
+                  background:
+                    var(--card-background-color,
+                    var(--ha-card-background)) !important;
+                  box-shadow: none !important;
+                  padding: 2px 4px !important;
+                  margin: 0 !important;
+                }
+              '
+            }
+          } %}
+
+          {% set ns.cards = ns.cards + [card] %}
+
+        {% endfor %}
+
+        {% set open_all = {
+          'type': 'custom:mushroom-template-card',
+          'primary': open_all_label,
+          'secondary':
+            'Desativado em modo de teste'
+            if testing else
+            'Abrir todos os estores selecionados',
+          'icon': 'mdi:window-shutter-open',
+          'icon_color':
+            'grey' if testing else 'green',
+          'tap_action': {
+            'action': 'none'
+          } if testing else {
+            'action': 'perform-action',
+            'perform_action': 'cover.open_cover',
+            'confirmation': {
+              'text': confirmation_label
+            },
+            'target': {
+              'entity_id': selected_covers
+            }
+          },
+          'hold_action': {
+            'action': 'none'
+          },
+          'card_mod': {
+            'style': '
+              ha-card {
+                border-radius: 18px !important;
+                border: 1px solid
+                  var(--divider-color) !important;
+                background:
+                  var(--card-background-color,
+                  var(--ha-card-background)) !important;
+                box-shadow: none !important;
+                padding: 2px 4px !important;
+              }
+            '
+          }
+        } %}
+
+        {% set ns.cards = ns.cards + [open_all] %}
+
+        {{ ns.cards }}
+
+  # ==========================================
+  # 7. DISPLAY POPUP
+  # ==========================================
+
+  - action: browser_mod.popup
+    data:
+      browser_id: "{{ browser_id }}"
+
+      title: "{{ title_text }}"
+
+      dismissable: true
+
+      right_button: "{{ dismiss_label }}"
+
+      initial_style: normal
+
+      popup_styles:
+        - style: all
+          styles: |
+            ha-dialog {
+              --ha-dialog-surface-background:
+                var(--primary-background-color) !important;
+
+              --ha-card-background:
+                var(--card-background-color,
+                var(--primary-background-color));
+
+              --ha-dialog-border-radius: 24px;
+            }
+
+            .content {
+              max-height: calc(100dvh - 170px);
+              overflow-y: auto;
+              overscroll-behavior: contain;
+            }
+
+            @media (max-width: 600px) {
+              .content {
+                max-height: calc(100dvh - 155px);
+              }
+            }
+
+      content:
+        type: vertical-stack
+        cards: "{{ popup_cards }}"
+
+  # ==========================================
+  # 8. REGISTER NOTIFICATION DATE
+  # ==========================================
+
+  - if:
+      - condition: template
+        value_template: "{{ not testing }}"
+
+    then:
+      - action: input_datetime.set_datetime
+        target:
+          entity_id: "{{ notification_helper }}"
+        data:
+          date: "{{ now().strftime('%Y-%m-%d') }}"
