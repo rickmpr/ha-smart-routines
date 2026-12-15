@@ -1,0 +1,348 @@
+blueprint:
+  name: Smart Morning - Cover Assistant v0.2.1
+
+  description: >
+    Contextual morning assistant for Home Assistant.
+
+    Displays a compact popup with dynamically
+    generated Mushroom cover cards.
+
+    Includes a safe visual test mode.
+
+    Requires Browser Mod and Mushroom Cards.
+
+    Covers are never moved automatically.
+
+  domain: script
+  author: rickmpr
+
+  input:
+
+    covers:
+      name: Shutters
+      description: Select the shutters to control.
+      selector:
+        entity:
+          domain: cover
+          multiple: true
+
+    morning_start:
+      name: Morning start
+      default: "06:30:00"
+      selector:
+        time: {}
+
+    morning_end:
+      name: Morning end
+      default: "11:00:00"
+      selector:
+        time: {}
+
+    sunrise_offset:
+      name: Minutes before sunrise
+      default: 30
+      selector:
+        number:
+          min: 0
+          max: 120
+          step: 5
+          mode: slider
+
+    last_notification:
+      name: Last notification
+      description: >
+        Select a date-only input_datetime helper.
+        Use a separate helper for each user.
+      selector:
+        entity:
+          domain: input_datetime
+
+    popup_title:
+      name: Popup title
+      default: "Good morning!"
+      selector:
+        text: {}
+
+    popup_message:
+      name: Popup message
+      default: "Would you like to open the shutters?"
+      selector:
+        text: {}
+
+    dismiss_text:
+      name: Dismiss button
+      default: "Not now"
+      selector:
+        text: {}
+
+    open_all_text:
+      name: Open all button
+      default: "Open all"
+      selector:
+        text: {}
+
+    confirmation_text:
+      name: Open all confirmation
+      default: "Open all selected shutters?"
+      selector:
+        text: {}
+
+    test_mode:
+      name: Test mode
+      description: >
+        Preview the popup at any time.
+
+        Ignores time, sunrise, cover state and
+        daily notification conditions.
+
+        Does not update the notification helper.
+
+        All cover movement controls are disabled.
+
+      default: false
+      selector:
+        boolean: {}
+
+mode: single
+
+fields:
+  browser_id:
+    name: Browser ID
+    description: Browser Mod browser identifier
+    required: true
+    selector:
+      text: {}
+
+variables:
+  selected_covers: !input covers
+  start_time: !input morning_start
+  end_time: !input morning_end
+  offset_minutes: !input sunrise_offset
+  notification_helper: !input last_notification
+  title_text: !input popup_title
+  message_text: !input popup_message
+  dismiss_label: !input dismiss_text
+  open_all_label: !input open_all_text
+  confirmation_label: !input confirmation_text
+  testing: !input test_mode
+
+sequence:
+
+  # 1. Validate Browser ID
+
+  - condition: template
+    value_template: >
+      {{ browser_id is defined
+         and browser_id | string | length > 0
+         and browser_id != 'THIS' }}
+
+  # 2. Check morning time window
+
+  - condition: template
+    value_template: >
+      {% if testing %}
+        true
+      {% else %}
+        {% set current_time = now().strftime('%H:%M:%S') %}
+        {{ start_time <= current_time < end_time }}
+      {% endif %}
+
+  # 3. Check sunrise condition
+
+  - condition: template
+    value_template: >
+      {% if testing %}
+        true
+      {% else %}
+
+        {% set sunrise = as_timestamp(
+          state_attr('sun.sun', 'next_rising'),
+          0
+        ) %}
+
+        {% set current = as_timestamp(now()) %}
+
+        {{
+          is_state('sun.sun', 'above_horizon')
+          or (
+            sunrise > 0
+            and 0 <= sunrise - current <= offset_minutes * 60
+          )
+        }}
+
+      {% endif %}
+
+  # 4. Check closed shutters
+
+  - condition: template
+    value_template: >
+      {% if testing %}
+        true
+      {% else %}
+
+        {% set ns = namespace(closed=false) %}
+
+        {% for cover in selected_covers %}
+
+          {% set position = state_attr(
+            cover,
+            'current_position'
+          ) %}
+
+          {% if states(cover) == 'closed'
+            or (position is number and position == 0) %}
+
+            {% set ns.closed = true %}
+
+          {% endif %}
+
+        {% endfor %}
+
+        {{ ns.closed }}
+
+      {% endif %}
+
+  # 5. Check daily notification
+
+  - condition: template
+    value_template: >
+      {% if testing %}
+        true
+      {% else %}
+        {{
+          states(notification_helper)
+          != now().strftime('%Y-%m-%d')
+        }}
+      {% endif %}
+
+  # 6. Build dynamic Mushroom cards
+
+  - variables:
+      popup_cards: >
+        {% set ns = namespace(cards=[]) %}
+
+        {% set header = {
+          'type': 'custom:mushroom-template-card',
+          'primary': message_text,
+          'secondary':
+            'Visual preview - controls disabled'
+            if testing else
+            'Select the shutters you want to open',
+          'icon': 'mdi:weather-sunny',
+          'icon_color': 'amber',
+          'tap_action': {
+            'action': 'none'
+          },
+          'card_mod': {
+            'style': '
+              ha-card {
+                border: none !important;
+                box-shadow: none !important;
+                background: transparent !important;
+                padding: 0 !important;
+              }
+            '
+          }
+        } %}
+
+        {% set ns.cards = ns.cards + [header] %}
+
+        {% for cover in selected_covers %}
+
+          {% set card = {
+            'type': 'custom:mushroom-cover-card',
+            'entity': cover,
+            'name': state_attr(
+              cover,
+              'friendly_name'
+            ) or cover,
+            'icon': 'mdi:window-shutter',
+            'show_buttons_control': not testing,
+            'show_position_control': false,
+            'layout': 'horizontal',
+            'tap_action': {
+              'action': 'none' if testing else 'more-info'
+            },
+            'hold_action': {
+              'action': 'none'
+            },
+            'double_tap_action': {
+              'action': 'none'
+            }
+          } %}
+
+          {% set ns.cards = ns.cards + [card] %}
+
+        {% endfor %}
+
+        {% set open_all = {
+          'type': 'custom:mushroom-template-card',
+          'primary': open_all_label,
+          'secondary':
+            'Disabled in test mode'
+            if testing else
+            'Open all selected shutters',
+          'icon': 'mdi:window-shutter-open',
+          'icon_color': 'grey' if testing else 'green',
+          'tap_action': {
+            'action': 'none'
+          } if testing else {
+            'action': 'perform-action',
+            'perform_action': 'cover.open_cover',
+            'confirmation': {
+              'text': confirmation_label
+            },
+            'target': {
+              'entity_id': selected_covers
+            }
+          },
+          'hold_action': {
+            'action': 'none'
+          },
+          'card_mod': {
+            'style': '
+              ha-card {
+                border-radius: 18px !important;
+                background: var(
+                  --dashboard-soft-surface,
+                  var(--ha-card-background)
+                ) !important;
+                box-shadow: none !important;
+              }
+            '
+          }
+        } %}
+
+        {% set ns.cards = ns.cards + [open_all] %}
+
+        {{ ns.cards }}
+
+  # 7. Display popup
+
+  - action: browser_mod.popup
+    data:
+      browser_id: "{{ browser_id }}"
+
+      title: "{{ title_text }}"
+
+      dismissable: true
+
+      right_button: "{{ dismiss_label }}"
+
+      content:
+        type: vertical-stack
+        cards: "{{ popup_cards }}"
+
+  # 8. Register notification date
+  # Never update the helper in test mode
+
+  - if:
+      - condition: template
+        value_template: "{{ not testing }}"
+
+    then:
+      - action: input_datetime.set_datetime
+        target:
+          entity_id: "{{ notification_helper }}"
+        data:
+          date: "{{ now().strftime('%Y-%m-%d') }}"
